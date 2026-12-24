@@ -125,6 +125,8 @@ async function show() {
     try { await checkPage(page, path.slice(3)); } catch (err) { console.error(err); page.innerHTML = `<main class="wide"><p class="empty">${esc(err.message)}</p></main>`; }
     return;
   }
+  // Start loading the PDF engine immediately on editor links, in parallel with auth/data checks.
+  if (path.startsWith('/make/')) warmUp();
   try {
     // Only check auth status on initial load or after sign-out/expiry, not on every tab click.
     if (!app.statusChecked || !app.status.signedIn) {
