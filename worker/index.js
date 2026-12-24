@@ -9,10 +9,32 @@ class Refused extends Error {
 }
 const DAY = 24 * 60 * 60 * 1000;
 const SESSION = 30 * DAY;
+const PBKDF2_ITERS = 100000;
+const DEFAULT_ADMIN = {
+  id: 'admin',
+  username: 'admin',
+  email: 'chsubhash92@gmail.com',
+  // Salted PBKDF2-SHA256 hash (100000 iterations). Plaintext password is never stored in code.
+  passwordHash: 'e95649f1d93b8bba2c6de94307f3a46c:d641b92f48aad99692793bb8dfb84caed6f8bd19b83fdbe25d3125abc74903e5',
+  role: 'admin',
+};
 const KINDS = new Set(['quotation', 'invoice', 'receipt', 'proposal', 'brochure', 'letter', 'certificate', 'report']);
 const encode = (s) => new TextEncoder().encode(s);
 const digest = async (s) => new Uint8Array(await crypto.subtle.digest('SHA-256', encode(s)));
 const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+const fromHex = (s) => Uint8Array.from(s.match(/.{1,2}/g) || [], (b) => parseInt(b, 16));
+
+async function hashPassword(password, saltHex = hex(crypto.getRandomValues(new Uint8Array(16)))) {
+  const key = await crypto.subtle.importKey('raw', encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: fromHex(saltHex), iterations: PBKDF2_ITERS }, key, 256);
+  return `${saltHex}:${hex(new Uint8Array(bits))}`;
+}
+async function verifyPassword(password, stored) {
+  const [saltHex, expectedHex] = String(stored || '').split(':');
+  if (!saltHex || !expectedHex || expectedHex.length !== 64) return false;
+  const derived = (await hashPassword(String(password || ''), saltHex)).split(':')[1];
+  return crypto.subtle.timingSafeEqual(fromHex(derived), fromHex(expectedHex));
+}
 
 function text(value, max, name) {
   const s = String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
@@ -40,10 +62,28 @@ export class Register extends DurableObject {
       CREATE INDEX IF NOT EXISTS documents_created ON documents (created_at);
       CREATE INDEX IF NOT EXISTS documents_number ON documents (kind, number);
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, until INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL, mark TEXT NOT NULL, until INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS app_data (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS drafts_updated ON drafts (updated_at);
     `);
+    this.ensureAdmin();
+  }
+
+  ensureAdmin() {
+    const count = this.sql.exec('SELECT COUNT(*) AS n FROM users').one().n;
+    if (count === 0) {
+      this.sql.exec(
+        'INSERT INTO users (id, username, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        DEFAULT_ADMIN.id, DEFAULT_ADMIN.username, DEFAULT_ADMIN.email, DEFAULT_ADMIN.passwordHash, DEFAULT_ADMIN.role, Date.now(),
+      );
+    }
   }
 
   /** Slows down guessing: at most `limit` in `ms` for one key. */
@@ -56,15 +96,20 @@ export class Register extends DurableObject {
     if (t.n > limit) throw new Refused(429, 'Too many tries. Please wait a few minutes.', 'SLOW_DOWN');
   }
 
-  async signedIn(request) {
+  async currentUser(request) {
     const id = (request.headers.get('cookie') || '').match(/(?:^|;\s*)patra=([a-f0-9]{64})/)?.[1];
-    if (!id) return false;
+    if (!id) return null;
     const key = hex(await digest(id));
-    // Changing the passcode signs everybody out
-    const row = this.sql.exec('SELECT until FROM sessions WHERE id = ?', `${await this.passMark()}:${key}`).toArray()[0];
-    return Boolean(row && row.until > Date.now());
+    const sess = this.sql.exec('SELECT user_id, mark, until FROM user_sessions WHERE id = ?', key).toArray()[0];
+    if (!sess || sess.until <= Date.now()) return null;
+    const user = this.sql.exec('SELECT id, username, email, password_hash, role FROM users WHERE id = ?', sess.user_id).toArray()[0];
+    if (!user) return null;
+    // Changing a user's password signs out old sessions
+    if (sess.mark !== await this.passMark(user.password_hash)) return null;
+    return user;
   }
-  async passMark() { return hex(await digest(`mark:${this.env.PASSCODE || ''}`)).slice(0, 16); }
+  async passMark(passwordHash) { return hex(await digest(`mark:${passwordHash}`)).slice(0, 16); }
+  publicUser(u) { return { id: u.id, username: u.username, email: u.email, role: u.role }; }
 
   async fetch(request) {
     try {
@@ -81,10 +126,12 @@ export class Register extends DurableObject {
     const path = url.pathname;
     const method = request.method;
     const who = request.headers.get('cf-connecting-ip') || 'local';
-    const ready = String(this.env.PASSCODE || '').length >= 10;
 
     // ---- Everybody ----
-    if (method === 'GET' && path === '/api/status') return json({ ready, signedIn: ready && await this.signedIn(request) });
+    if (method === 'GET' && path === '/api/status') {
+      const user = await this.currentUser(request);
+      return json({ ready: true, signedIn: Boolean(user), user: user ? this.publicUser(user) : null });
+    }
     if (method === 'GET' && path.startsWith('/api/verify/')) {
       this.slow(`v:${who}`, 60, 60 * 1000);
       const code = cleanCode(decodeURIComponent(path.slice(12)));
@@ -99,26 +146,46 @@ export class Register extends DurableObject {
     const body = method === 'GET' ? {} : await request.json().catch(() => { throw new Refused(400, 'The request could not be read'); });
 
     if (method === 'POST' && path === '/api/sign-in') {
-      if (!ready) throw new Refused(503, 'Verify is not set up yet. Add the secret PASSCODE in Cloudflare, with 10 letters or more.', 'NOT_SET_UP');
-      this.slow(`p:${who}`, 8, 15 * 60 * 1000);
-      this.slow('p:all', 60, 15 * 60 * 1000);
-      const [a, b] = await Promise.all([digest(String(body.passcode || '')), digest(this.env.PASSCODE)]);
-      if (!crypto.subtle.timingSafeEqual(a, b)) throw new Refused(401, 'This passcode is not right');
+      this.slow(`p:${who}`, 10, 15 * 60 * 1000);
+      this.slow('p:all', 80, 15 * 60 * 1000);
+      const identifier = text(body.identifier ?? body.email ?? body.username, 200, 'Email or username').toLowerCase();
+      const password = String(body.password || '');
+      if (!identifier || !password) throw new Refused(400, 'Enter your email or username and password');
+      const user = this.sql.exec('SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ?', identifier, identifier).toArray()[0];
+      if (!user || !await verifyPassword(password, user.password_hash)) {
+        throw new Refused(401, 'Invalid email/username or password');
+      }
       const id = hex(crypto.getRandomValues(new Uint8Array(32)));
-      this.sql.exec('DELETE FROM sessions WHERE until < ?', Date.now());
-      this.sql.exec('INSERT INTO sessions (id, until) VALUES (?, ?)', `${await this.passMark()}:${hex(await digest(id))}`, Date.now() + SESSION);
+      this.sql.exec('DELETE FROM user_sessions WHERE until < ?', Date.now());
+      this.sql.exec('INSERT INTO user_sessions (id, user_id, mark, until) VALUES (?, ?, ?, ?)', hex(await digest(id)), user.id, await this.passMark(user.password_hash), Date.now() + SESSION);
       this.tries.delete(`p:${who}`);
       const secure = url.protocol === 'https:' ? '; Secure' : '';
-      return json({ ok: true }, 200, { 'Set-Cookie': `patra=${id}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${SESSION / 1000}${secure}` });
+      return json({ ok: true, user: this.publicUser(user) }, 200, { 'Set-Cookie': `patra=${id}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${SESSION / 1000}${secure}` });
     }
     if (method === 'POST' && path === '/api/sign-out') {
       const id = (request.headers.get('cookie') || '').match(/(?:^|;\s*)patra=([a-f0-9]{64})/)?.[1];
-      if (id) this.sql.exec('DELETE FROM sessions WHERE id = ?', `${await this.passMark()}:${hex(await digest(id))}`);
+      if (id) this.sql.exec('DELETE FROM user_sessions WHERE id = ?', hex(await digest(id)));
       return json({ ok: true }, 200, { 'Set-Cookie': 'patra=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0' });
     }
 
-    // ---- Only with the passcode ----
-    if (!ready || !await this.signedIn(request)) throw new Refused(401, 'Type your passcode first', 'SIGN_IN');
+    // ---- Signed-in users only ----
+    const user = await this.currentUser(request);
+    if (!user) throw new Refused(401, 'Please sign in first', 'SIGN_IN');
+
+    if (method === 'POST' && path === '/api/change-password') {
+      const currentPassword = String(body.currentPassword || '');
+      const newPassword = String(body.newPassword || '');
+      if (newPassword.length < 8) throw new Refused(400, 'New password must be at least 8 characters');
+      if (newPassword.length > 200) throw new Refused(400, 'New password is too long');
+      if (!await verifyPassword(currentPassword, user.password_hash)) throw new Refused(401, 'Current password is not right');
+      const nextHash = await hashPassword(newPassword);
+      this.sql.exec('UPDATE users SET password_hash = ? WHERE id = ?', nextHash, user.id);
+      this.sql.exec('DELETE FROM user_sessions WHERE user_id = ?', user.id);
+      const id = hex(crypto.getRandomValues(new Uint8Array(32)));
+      this.sql.exec('INSERT INTO user_sessions (id, user_id, mark, until) VALUES (?, ?, ?, ?)', hex(await digest(id)), user.id, await this.passMark(nextHash), Date.now() + SESSION);
+      const secure = url.protocol === 'https:' ? '; Secure' : '';
+      return json({ ok: true }, 200, { 'Set-Cookie': `patra=${id}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${SESSION / 1000}${secure}` });
+    }
 
     // ---- Cloud storage for settings, products, preferences, and draft documents ----
     if (path === '/api/data' && method === 'GET') {

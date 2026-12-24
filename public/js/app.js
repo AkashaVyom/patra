@@ -18,6 +18,7 @@ let syncPromise = null;
 const handleSyncError = (err) => {
   if (err?.status === 401) {
     app.status.signedIn = false;
+    app.status.user = null;
     app.statusChecked = true;
     app.synced = false;
     toast('Your session ended. Please sign in again.', 'error');
@@ -56,6 +57,7 @@ app.checkStatus = async () => {
 app.signOut = async () => {
   await api('/api/sign-out', { method: 'POST', body: {} }).catch(() => {});
   app.status.signedIn = false;
+  app.status.user = null;
   app.statusChecked = true;
   app.synced = false;
   syncPromise = null;
@@ -65,18 +67,24 @@ app.signOut = async () => {
 };
 app.go = (path, replace = false) => { history[replace ? 'replaceState' : 'pushState'](null, '', path); return show(); };
 
-/** Asks for the passcode. Gives true when it was right. */
+/** Asks for login credentials. Gives true when signed in. */
 app.askPasscode = () => new Promise((done) => {
   const d = popup({
-    title: 'Your passcode',
-    body: '<form id="p-form"><div class="field"><label for="p-code">Passcode</label><input id="p-code" type="password" autocomplete="current-password" required maxlength="200" /></div><p class="help">It is the word that you wrote in Cloudflare as PASSCODE. This computer stays signed in for 30 days.</p></form>',
-    foot: '<button type="button" class="btn" data-close>Go back</button><button type="submit" form="p-form" class="btn btn-primary">Go on</button>',
+    title: 'Sign in',
+    body: '<form id="p-form"><div class="field"><label for="p-user">Email or username</label><input id="p-user" type="text" autocomplete="username" required maxlength="200" placeholder="you@example.com or admin" /></div><div class="field"><label for="p-code">Password</label><input id="p-code" type="password" autocomplete="current-password" required maxlength="200" /></div><p class="help">This browser stays signed in for 30 days.</p></form>',
+    foot: '<button type="button" class="btn" data-close>Go back</button><button type="submit" form="p-form" class="btn btn-primary">Sign in</button>',
     onClose: () => done(Boolean(app.status.signedIn)),
   });
-  d.querySelector('#p-code').focus();
+  d.querySelector('#p-user').focus();
   d.querySelector('form').onsubmit = async (e) => {
     e.preventDefault();
-    try { await api('/api/sign-in', { method: 'POST', body: { passcode: d.querySelector('#p-code').value } }); app.status.signedIn = true; d.close(); } catch (err) { fail(err); d.querySelector('#p-code').select(); }
+    try {
+      const r = await api('/api/sign-in', { method: 'POST', body: { identifier: d.querySelector('#p-user').value.trim(), password: d.querySelector('#p-code').value } });
+      app.status.signedIn = true;
+      app.status.user = r.user || null;
+      app.statusChecked = true;
+      d.close();
+    } catch (err) { fail(err); d.querySelector('#p-code').select(); }
   };
 });
 
@@ -199,38 +207,36 @@ function loginPage(page) {
     page.querySelector('#retry').onclick = () => show();
     return;
   }
-  if (!app.status.ready) {
-    page.innerHTML = `<main class="check-page"><div class="card check-card"><div class="verdict warn"><i>${icon('lock', 28)}</i><div><h1>Set up login first</h1><p>Add your secret passcode in Cloudflare to unlock Patra and cloud storage.</p></div></div>
-      <ol class="steps"><li>Open Cloudflare, then <b>Workers &amp; Pages</b>, then <b>patra</b>.</li><li>Open <b>Settings</b>, then <b>Variables and Secrets</b>, then <b>Add</b>.</li><li>Type: <b>Secret</b>. Name: <b>PASSCODE</b>. Value: your own passcode, with 10 letters or more.</li><li>Click <b>Deploy</b>, wait a minute, and click below.</li></ol>
-      <button type="button" class="btn btn-primary btn-lg full" id="retry">Check again</button></div></main>`;
-    page.querySelector('#retry').onclick = () => show();
-    return;
-  }
   page.innerHTML = `<main class="check-page"><div class="card check-card">
-    <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px"><span class="tile-icon">${icon('lock', 22)}</span><div><h1 style="font-size:24px">Sign in to Patra</h1><p class="help">Your documents, products and settings are stored in Cloudflare.</p></div></div>
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px"><span class="tile-icon">${icon('lock', 22)}</span><div><h1 style="font-size:24px">Sign in to Patra</h1><p class="help">Enter your email or username and password.</p></div></div>
     <form id="login-form">
-      <div class="field"><label for="login-pass">Passcode</label><input id="login-pass" type="password" autocomplete="current-password" required maxlength="200" placeholder="Enter your passcode" /></div>
+      <div class="field"><label for="login-user">Email or username</label><input id="login-user" type="text" autocomplete="username" required maxlength="200" placeholder="Email or username" /></div>
+      <div class="field"><label for="login-pass">Password</label><input id="login-pass" type="password" autocomplete="current-password" required maxlength="200" placeholder="Password" /></div>
       <button type="submit" class="btn btn-primary btn-lg full" id="login-btn">Sign in</button>
     </form>
     <p class="help" style="margin-top:16px;text-align:center">This browser stays signed in for 30 days. Need to verify a PDF? <a href="/v">Check a document</a>.</p>
   </div></main>`;
-  const input = page.querySelector('#login-pass');
+  const userInput = page.querySelector('#login-user');
+  const passInput = page.querySelector('#login-pass');
   const btn = page.querySelector('#login-btn');
-  input.focus();
+  userInput.focus();
   page.querySelector('#login-form').onsubmit = async (e) => {
     e.preventDefault();
     btn.disabled = true;
     btn.textContent = 'Signing in…';
     try {
-      await api('/api/sign-in', { method: 'POST', body: { passcode: input.value } });
+      const r = await api('/api/sign-in', { method: 'POST', body: { identifier: userInput.value.trim(), password: passInput.value } });
       app.status.signedIn = true;
+      app.status.user = r.user || null;
+      app.statusChecked = true;
       app.synced = false;
+      syncPromise = null;
       await show();
     } catch (err) {
       btn.disabled = false;
       btn.textContent = 'Sign in';
       fail(err);
-      input.select();
+      passInput.select();
     }
   };
 }
@@ -375,8 +381,18 @@ async function settingsPage(page) {
       ${I('Name', 'name')}${I('Address', 'address', { area: true })}<div class="pair">${I('Phone', 'phone')}${I('Email', 'email')}${I('Website', 'website')}${I('GSTIN', 'gstin', { place: 'Leave empty if you have none' })}${I('Who signs', 'signer')}${I('UPI ID, for the pay QR code', 'upi', { place: 'name@bank' })}</div>${I('Bank details, for invoices', 'bank', { area: true, place: 'Bank, account number, IFSC' })}
       <div class="pair"><div class="field"><label for="g-style">Look of new documents</label><select id="g-style"><option value="navy">Dark blue</option><option value="light">White, needs less ink</option></select></div><div class="field"><label for="g-lang">Language of new documents</label><select id="g-lang"><option value="en">English</option><option value="te">తెలుగు</option><option value="hi">हिन्दी</option></select></div></div></section>
     <section class="card panel"><h2>Your signature</h2><p class="help">Draw it with a finger or the mouse, or choose a picture with a white background.</p><div id="sign"></div></section>
-    <section class="card panel" id="qr"><h2>QR codes to check a document</h2>
-      ${app.status.ready ? `<p class="help">${app.status.signedIn ? 'It works, and this computer is signed in.' : 'It works. Type your passcode to use it on this computer.'}</p><button type="button" class="btn" id="qr-in">${app.status.signedIn ? 'Sign out' : 'Type the passcode'}</button>` : app.status.offline ? '<p class="help">Patra cannot be reached now. Check your internet.</p>' : '<p class="help">One step is missing. Until then, you can make PDFs without QR code.</p><ol class="steps"><li>Open Cloudflare, then <b>Workers &amp; Pages</b>, then <b>patra</b>.</li><li>Open <b>Settings</b>, then <b>Variables and Secrets</b>, then <b>Add</b>.</li><li>Type: <b>Secret</b>. Name: <b>PASSCODE</b>. Value: your own passcode, with 10 letters or more.</li><li>Click <b>Deploy</b>, wait a minute and open this page again.</li></ol>'}</section>
+    <section class="card panel" id="qr"><h2>Account &amp; login</h2>
+      ${app.status.user ? `<p class="help" style="margin-bottom:12px">Signed in as <strong>${esc(app.status.user.email)}</strong> (${esc(app.status.user.username)} · ${esc(app.status.user.role)}).</p>` : ''}
+      <form id="pw-form" style="margin-bottom:14px">
+        <div class="pair">
+          <div class="field"><label for="pw-cur">Current password</label><input id="pw-cur" type="password" autocomplete="current-password" required maxlength="200" /></div>
+          <div class="field"><label for="pw-new">New password</label><input id="pw-new" type="password" autocomplete="new-password" required minlength="8" maxlength="200" placeholder="At least 8 characters" /></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="submit" class="btn btn-primary" id="pw-save">Change password</button>
+          <button type="button" class="btn" id="qr-in">Sign out</button>
+        </div>
+      </form></section>
     <section class="card panel" id="drive"><h2>Google Drive</h2><p class="help">A small script in your own Google account saves the PDFs. It only adds files to the folders AKVL Public and AKVL Private.</p>
       <div class="field"><label for="g-key">Passcode for Drive</label><div class="copy-row" style="margin:0"><input id="g-key" value="${esc(app.settings.drive.key)}" maxlength="80" placeholder="Click “Make one”" autocomplete="off" /><button type="button" class="btn" id="g-new">Make one</button></div></div>
       <ol class="steps"><li>Open <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com</a> and sign in. A new project opens.</li><li>Delete the text there, and paste this script:</li></ol>
@@ -394,7 +410,18 @@ async function settingsPage(page) {
   $('#g-style').onchange = (e) => { app.settings.style = e.target.value; keep(); };
   $('#g-lang').onchange = (e) => { app.settings.lang = e.target.value; keep(); };
   signature($('#sign'), c, keep);
-  if ($('#qr-in')) $('#qr-in').onclick = async () => { if (app.status.signedIn) { await app.signOut(); } else if (await app.askPasscode()) settingsPage(page); };
+  if ($('#qr-in')) $('#qr-in').onclick = () => app.signOut();
+  if ($('#pw-form')) $('#pw-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = $('#pw-save');
+    btn.disabled = true;
+    try {
+      await api('/api/change-password', { method: 'POST', body: { currentPassword: $('#pw-cur').value, newPassword: $('#pw-new').value } });
+      $('#pw-cur').value = '';
+      $('#pw-new').value = '';
+      toast('Password changed');
+    } catch (err) { fail(err); } finally { btn.disabled = false; }
+  };
   const code = () => { $('#g-code').textContent = driveScript($('#g-key').value.trim()); };
   code();
   $('#g-key').oninput = () => { app.settings.drive.key = $('#g-key').value.trim(); keep(); code(); };

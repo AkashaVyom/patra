@@ -232,7 +232,7 @@ export async function makerPage(root, id, app) {
         ${canPickFolder ? `<p style="margin:-4px 0 14px 27px"><button type="button" class="btn btn-sm" id="s-folder">${icon('folder', 15)} ${folder ? 'Other folder' : 'Choose a folder'}</button></p>` : ''}
         <label class="check"><input type="checkbox" id="s-drive" ${drive ? '' : 'disabled'} ${drive && await store.get('useDrive') ? 'checked' : ''} /><span>In Google Drive<small>${drive ? '' : 'Set it up one time in <a href="/settings#drive">Settings</a>'}</small></span></label>
         <div class="field" id="s-who" ${drive ? '' : 'hidden'} style="margin-left:27px">${K.private ? '<p class="help">Goes to the folder AKVL Private. Papers with prices never get a public link.</p>' : `<select id="s-public" aria-label="Who can open it"><option value="">Only me (AKVL Private)</option><option value="1" ${K.public ? 'selected' : ''}>Anyone with the link (AKVL Public)</option></select>`}</div>
-        ${doc.qr ? `<p class="help">${!app.status.ready ? `<span style="color:var(--danger)">The QR code needs one setting in Cloudflare first (PASSCODE). Without it, take away the tick at “QR code”.</span>` : local ? '<span style="color:var(--danger)">You are on a test address. The QR code will only work on this computer.</span>' : doc.sent?.code ? 'You saved this before. The new PDF gets a new QR code, and the old one is marked as cancelled.' : 'The QR code goes in your list, so people can check it.'}</p>` : ''}`,
+        ${doc.qr ? `<p class="help">${!app.status.ready ? '<span style="color:var(--danger)">Cloudflare cannot be reached right now. Without it, take away the tick at “QR code”.</span>' : local ? '<span style="color:var(--danger)">You are on a test address. The QR code will only work on this computer.</span>' : doc.sent?.code ? 'You saved this before. The new PDF gets a new QR code, and the old one is marked as cancelled.' : 'The QR code goes in your list, so people can check it.'}</p>` : ''}`,
       foot: `<button type="button" class="btn" data-close>Go back</button><button type="button" class="btn btn-primary" id="s-go">${icon('download', 16)} Save</button>`,
     });
     const q = (x) => d.querySelector(x);
@@ -249,7 +249,6 @@ export async function makerPage(root, id, app) {
       try {
         const handle = here ? await folderReady() : null; // first, while the click still counts
         if (doc.qr) {
-          if (!app.status.ready) throw new Error('Add the secret PASSCODE in Cloudflare first, or take away the tick at “QR code”.');
           if (!app.status.signedIn && !await app.askPasscode()) { go.disabled = false; go.textContent = 'Save'; return; }
         }
         const code = doc.qr ? newCode() : null;
