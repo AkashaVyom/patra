@@ -57,3 +57,74 @@ export async function readBackup(text) {
   for (const d of b.docs || []) if (d?.id && d?.kind && d?.fields) await putDoc(d);
   return { products: b.products.length, docs: (b.docs || []).length };
 }
+
+// ---------- Cloudflare sync ----------
+const cleanSettings = (settings) => {
+  const s = structuredClone(settings);
+  if (s.drive) s.drive.key = '';
+  return s;
+};
+export const syncSettings = (settings, api) => api('/api/data/settings', { method: 'PUT', body: cleanSettings(settings) });
+export const syncProducts = (products, api) => api('/api/data/products', { method: 'PUT', body: { products } });
+export const syncPrefs = (prefs, api) => api('/api/data/prefs', { method: 'PUT', body: prefs });
+export const syncDoc = (doc, api) => api(`/api/data/docs/${encodeURIComponent(doc.id)}`, { method: 'PUT', body: doc });
+export const syncDeleteDoc = (id, api) => api(`/api/data/docs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+/** Pulls settings, products, preferences and documents from Cloudflare and merges with IndexedDB. */
+export async function pullFromCloud(api) {
+  const remote = await api('/api/data');
+  const localSettings = await get('settings');
+  const localProducts = await get('products');
+  const localDocs = await allDocs();
+
+  let settings;
+  if (remote.settings) {
+    settings = {
+      ...FIRST_SETTINGS,
+      ...remote.settings,
+      company: { ...FIRST_SETTINGS.company, ...remote.settings.company },
+      drive: { url: remote.settings.drive?.url || localSettings?.drive?.url || '', key: localSettings?.drive?.key || '' },
+    };
+    await set('settings', settings);
+  } else {
+    settings = localSettings
+      ? { ...FIRST_SETTINGS, ...localSettings, company: { ...FIRST_SETTINGS.company, ...localSettings.company } }
+      : structuredClone(FIRST_SETTINGS);
+    await set('settings', settings);
+    await syncSettings(settings, api);
+  }
+
+  let products;
+  if (Array.isArray(remote.products) && remote.products.length) {
+    products = remote.products;
+    await set('products', products);
+  } else {
+    products = Array.isArray(localProducts) && localProducts.length ? localProducts : structuredClone(FIRST_PRODUCTS);
+    await set('products', products);
+    await syncProducts(products, api);
+  }
+
+  if (remote.prefs?.lastProduct !== undefined) await set('lastProduct', remote.prefs.lastProduct);
+  if (remote.prefs?.useDrive !== undefined) await set('useDrive', remote.prefs.useDrive);
+
+  const deletedMap = new Map((remote.deletedDocs || []).map((d) => [d.id, d.updated || 0]));
+  const remoteDocs = new Map((remote.docs || []).map((d) => [d.id, d]));
+
+  for (const d of remoteDocs.values()) {
+    const mine = localDocs.find((x) => x.id === d.id);
+    if (!mine || (d.updated || 0) >= (mine.updated || 0)) await putDoc(d);
+  }
+  for (const mine of localDocs) {
+    const delAt = deletedMap.get(mine.id);
+    if (delAt && delAt >= (mine.updated || 0)) {
+      await deleteDoc(mine.id);
+      continue;
+    }
+    const theirs = remoteDocs.get(mine.id);
+    if (!theirs || (mine.updated || 0) > (theirs.updated || 0)) {
+      await syncDoc(mine, api);
+    }
+  }
+
+  return { settings, products };
+}

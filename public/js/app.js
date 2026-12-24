@@ -10,12 +10,51 @@ import { makerPage, newDocument, productOf } from './maker.js';
 import { esc, icon, toast, fail, popup, ask, copyRow, agoText } from './ui.js';
 
 const root = document.getElementById('app');
-const app = { settings: null, products: [], status: { ready: false, signedIn: false } };
+const app = { settings: null, products: [], status: { ready: false, signedIn: false }, synced: false };
 let leave = () => {};
 let turn = 0;
 
-app.saveSettings = () => store.set('settings', app.settings);
+const handleSyncError = (err) => {
+  if (err?.status === 401) {
+    app.status.signedIn = false;
+    app.synced = false;
+    toast('Your session ended. Please sign in again.', 'error');
+    show();
+  } else {
+    fail(err);
+  }
+};
+app.saveSettings = async () => {
+  await store.set('settings', app.settings);
+  if (app.status.signedIn) store.syncSettings(app.settings, api).catch(handleSyncError);
+};
+app.saveProducts = async () => {
+  await store.set('products', app.products);
+  if (app.status.signedIn) store.syncProducts(app.products, api).catch(handleSyncError);
+};
+app.saveDoc = async (doc) => {
+  await store.putDoc(doc);
+  if (app.status.signedIn) await store.syncDoc(doc, api).catch((err) => { handleSyncError(err); throw err; });
+};
+app.deleteDoc = async (id) => {
+  await store.deleteDoc(id);
+  if (app.status.signedIn) store.syncDeleteDoc(id, api).catch(handleSyncError);
+};
+app.setPref = async (key, value) => {
+  await store.set(key, value);
+  if (app.status.signedIn && (key === 'lastProduct' || key === 'useDrive')) {
+    store.syncPrefs({ [key]: value }, api).catch(handleSyncError);
+  }
+};
 app.checkStatus = async () => { try { app.status = await api('/api/status'); } catch { app.status = { ready: false, signedIn: false, offline: true }; } return app.status; };
+app.signOut = async () => {
+  await api('/api/sign-out', { method: 'POST', body: {} }).catch(() => {});
+  app.status.signedIn = false;
+  app.synced = false;
+  app.settings = null;
+  app.products = [];
+  app.go('/', true);
+};
 app.go = (path, replace = false) => { history[replace ? 'replaceState' : 'pushState'](null, '', path); return show(); };
 
 /** Asks for the passcode. Gives true when it was right. */
@@ -36,12 +75,17 @@ app.askPasscode = () => new Promise((done) => {
 const NAV = [['/', 'New'], ['/documents', 'Documents'], ['/products', 'Products'], ['/settings', 'Settings']];
 function frame(path, outside) {
   const dark = document.documentElement.dataset.theme === 'dark';
+  const showNav = !outside && app.status.signedIn;
   root.innerHTML = `
     <header class="site-head navy space-bg"><div class="wide"><a class="brand" href="/"><img src="/logo.svg" alt="" width="28" height="28" />Patra</a>
-      ${outside ? '' : `<nav class="site-nav" aria-label="Main">${NAV.map(([to, n]) => `<a href="${to}" ${path === to || (to === '/' && path.startsWith('/make')) ? 'class="active" aria-current="page"' : ''}>${n}</a>`).join('')}</nav>`}
-      <span class="grow"></span><button type="button" class="btn-icon" id="theme" aria-label="${dark ? 'Light colours' : 'Dark colours'}">${icon(dark ? 'sun' : 'moon', 18)}</button></div></header>
+      ${showNav ? `<nav class="site-nav" aria-label="Main">${NAV.map(([to, n]) => `<a href="${to}" ${path === to || (to === '/' && path.startsWith('/make')) ? 'class="active" aria-current="page"' : ''}>${n}</a>`).join('')}</nav>` : ''}
+      <span class="grow"></span>
+      ${showNav ? `<button type="button" class="btn-icon" id="signout" title="Sign out" aria-label="Sign out">${icon('logout', 18)}</button>` : ''}
+      <button type="button" class="btn-icon" id="theme" aria-label="${dark ? 'Light colours' : 'Dark colours'}">${icon(dark ? 'sun' : 'moon', 18)}</button></div></header>
     <div id="page" style="display:contents"></div>
     ${path.startsWith('/make') ? '' : '<footer class="site-foot"><div class="wide"><span>Patra by AkashaVyom Labs</span><nav><a href="/v">Check a document</a><a href="https://akashavyomlabs.vercel.app" target="_blank" rel="noopener">AkashaVyom Labs</a></nav></div></footer>'}`;
+  const signout = document.getElementById('signout');
+  if (signout) signout.onclick = () => app.signOut();
   document.getElementById('theme').onclick = (e) => {
     const to = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', to);
@@ -62,14 +106,24 @@ async function show() {
   const page = frame(path, outside);
   try {
     if (outside) { document.title = 'Check a document | Patra'; await checkPage(page, path.slice(3)); return; }
-    if (!app.settings) await start();
+    await app.checkStatus();
     if (mine !== turn) return;
-    if (path === '/') { document.title = 'Patra | AkashaVyom Labs'; await homePage(page); } else if (path.startsWith('/make/')) {
+    if (!app.status.signedIn) {
+      document.title = 'Sign in | Patra';
+      frame(path, false);
+      loginPage(document.getElementById('page'));
+      return;
+    }
+    if (!app.settings || !app.synced) await start();
+    if (mine !== turn) return;
+    // Re-render header now that we know we are signed in
+    const activePage = frame(path, false);
+    if (path === '/') { document.title = 'Patra | AkashaVyom Labs'; await homePage(activePage); } else if (path.startsWith('/make/')) {
       document.title = 'Write | Patra';
-      const off = await makerPage(page, path.slice(6), app);
+      const off = await makerPage(activePage, path.slice(6), app);
       if (mine === turn) leave = off; else off();
       return;
-    } else if (path === '/documents') { document.title = 'Documents | Patra'; await documentsPage(page); } else if (path === '/products') { document.title = 'Products | Patra'; productsPage(page); } else if (path === '/settings') { document.title = 'Settings | Patra'; await settingsPage(page); } else page.innerHTML = '<main class="wide"><p class="empty">This page does not exist. <a href="/">Go to the start</a></p></main>';
+    } else if (path === '/documents') { document.title = 'Documents | Patra'; await documentsPage(activePage); } else if (path === '/products') { document.title = 'Products | Patra'; productsPage(activePage); } else if (path === '/settings') { document.title = 'Settings | Patra'; await settingsPage(activePage); } else activePage.innerHTML = '<main class="wide"><p class="empty">This page does not exist. <a href="/">Go to the start</a></p></main>';
     if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView(); else scrollTo(0, 0);
   } catch (err) {
     console.error(err);
@@ -77,6 +131,23 @@ async function show() {
   }
 }
 async function start() {
+  if (app.status.signedIn) {
+    try {
+      const synced = await store.pullFromCloud(api);
+      app.settings = synced.settings;
+      app.products = synced.products;
+      app.synced = true;
+      navigator.storage?.persist?.().catch(() => {});
+      return;
+    } catch (err) {
+      if (err?.status === 401) {
+        app.status.signedIn = false;
+        app.synced = false;
+        throw err;
+      }
+      fail(err);
+    }
+  }
   let s = await store.get('settings');
   let p = await store.get('products');
   if (!s) { s = structuredClone(store.FIRST_SETTINGS); await store.set('settings', s); }
@@ -84,6 +155,48 @@ async function start() {
   app.settings = { ...store.FIRST_SETTINGS, ...s, company: { ...store.FIRST_SETTINGS.company, ...s.company } };
   app.products = p;
   navigator.storage?.persist?.().catch(() => {});
+}
+
+function loginPage(page) {
+  if (app.status.offline) {
+    page.innerHTML = `<main class="check-page"><div class="card check-card"><div class="verdict warn"><i>${icon('alert', 28)}</i><div><h1>Cannot reach Patra</h1><p>Check your internet connection and try again.</p></div></div><button type="button" class="btn btn-primary btn-lg full" id="retry">Try again</button></div></main>`;
+    page.querySelector('#retry').onclick = () => show();
+    return;
+  }
+  if (!app.status.ready) {
+    page.innerHTML = `<main class="check-page"><div class="card check-card"><div class="verdict warn"><i>${icon('lock', 28)}</i><div><h1>Set up login first</h1><p>Add your secret passcode in Cloudflare to unlock Patra and cloud storage.</p></div></div>
+      <ol class="steps"><li>Open Cloudflare, then <b>Workers &amp; Pages</b>, then <b>patra</b>.</li><li>Open <b>Settings</b>, then <b>Variables and Secrets</b>, then <b>Add</b>.</li><li>Type: <b>Secret</b>. Name: <b>PASSCODE</b>. Value: your own passcode, with 10 letters or more.</li><li>Click <b>Deploy</b>, wait a minute, and click below.</li></ol>
+      <button type="button" class="btn btn-primary btn-lg full" id="retry">Check again</button></div></main>`;
+    page.querySelector('#retry').onclick = () => show();
+    return;
+  }
+  page.innerHTML = `<main class="check-page"><div class="card check-card">
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px"><span class="tile-icon">${icon('lock', 22)}</span><div><h1 style="font-size:24px">Sign in to Patra</h1><p class="help">Your documents, products and settings are stored in Cloudflare.</p></div></div>
+    <form id="login-form">
+      <div class="field"><label for="login-pass">Passcode</label><input id="login-pass" type="password" autocomplete="current-password" required maxlength="200" placeholder="Enter your passcode" /></div>
+      <button type="submit" class="btn btn-primary btn-lg full" id="login-btn">Sign in</button>
+    </form>
+    <p class="help" style="margin-top:16px;text-align:center">This browser stays signed in for 30 days. Need to verify a PDF? <a href="/v">Check a document</a>.</p>
+  </div></main>`;
+  const input = page.querySelector('#login-pass');
+  const btn = page.querySelector('#login-btn');
+  input.focus();
+  page.querySelector('#login-form').onsubmit = async (e) => {
+    e.preventDefault();
+    btn.disabled = true;
+    btn.textContent = 'Signing in…';
+    try {
+      await api('/api/sign-in', { method: 'POST', body: { passcode: input.value } });
+      app.status.signedIn = true;
+      app.synced = false;
+      await show();
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Sign in';
+      fail(err);
+      input.select();
+    }
+  };
 }
 
 document.addEventListener('click', (e) => {
@@ -137,7 +250,7 @@ async function documentsPage(page) {
     const d = docs.find((x) => x.id === b.dataset.id);
     try {
       if (b.dataset.do === 'copy') app.go(`/make/${(await newDocument(d.kind, app, d)).id}`);
-      else if (b.dataset.do === 'get') { const f = await store.getFile(d.id); if (f) download(f.name, f.bytes); else toast('The PDF is not on this computer. Open the document and save it again.', 'error'); } else if (await ask('Delete this document?', 'It goes away from this computer, with its PDF here. Files in your folder and in Google Drive stay. Its QR code keeps working.', 'Delete', true)) { await store.deleteDoc(d.id); docs.splice(docs.indexOf(d), 1); draw(); }
+      else if (b.dataset.do === 'get') { const f = await store.getFile(d.id); if (f) download(f.name, f.bytes); else toast('The PDF is not on this computer. Open the document and save it again.', 'error'); } else if (await ask('Delete this document?', 'It is deleted from Cloudflare and this computer. Files in your folder and in Google Drive stay. Its QR code keeps working.', 'Delete', true)) { await app.deleteDoc(d.id); docs.splice(docs.indexOf(d), 1); draw(); }
     } catch (err) { fail(err); }
   };
 }
@@ -205,13 +318,13 @@ function editProduct(p, page) {
     Object.assign(now, { name: $('#pn').value.trim(), line: $('#ps').value.trim(), color: $('#pc').value, link });
     if (!now.name) return;
     if (p) app.products[app.products.indexOf(p)] = now; else app.products.push(now);
-    try { await store.set('products', app.products); d.close(); productsPage(page); toast('Saved'); } catch (err) { fail(err); }
+    try { await app.saveProducts(); d.close(); productsPage(page); toast('Saved'); } catch (err) { fail(err); }
   };
   if (p) $('#pd').onclick = async () => {
     if (app.products.length < 2) { toast('Keep at least one product', 'error'); return; }
     if (!await ask(`Delete ${p.name}?`, 'PDFs that you already made do not change.', 'Delete', true)) return;
     app.products.splice(app.products.indexOf(p), 1);
-    await store.set('products', app.products);
+    await app.saveProducts();
     d.close();
     productsPage(page);
   };
@@ -222,7 +335,7 @@ async function settingsPage(page) {
   const c = app.settings.company;
   const I = (label, k, { area = false, place = '' } = {}) => `<div class="field"><label for="c-${k}">${label}</label>${area ? `<textarea id="c-${k}" data-c="${k}" maxlength="400" placeholder="${esc(place)}">${esc(c[k])}</textarea>` : `<input id="c-${k}" data-c="${k}" maxlength="200" value="${esc(c[k])}" placeholder="${esc(place)}" />`}</div>`;
   await app.checkStatus();
-  page.innerHTML = `<main class="wide"><h1>Settings</h1><p class="lead">Fill this one time. It stays on this computer.</p>
+  page.innerHTML = `<main class="wide"><h1>Settings</h1><p class="lead">Fill this one time. It is stored in Cloudflare and synced to every device you sign in on.</p>
     <section class="card panel"><h2>Your company</h2><p class="help">Comes on every quotation, invoice, receipt and letter.</p>
       ${I('Name', 'name')}${I('Address', 'address', { area: true })}<div class="pair">${I('Phone', 'phone')}${I('Email', 'email')}${I('Website', 'website')}${I('GSTIN', 'gstin', { place: 'Leave empty if you have none' })}${I('Who signs', 'signer')}${I('UPI ID, for the pay QR code', 'upi', { place: 'name@bank' })}</div>${I('Bank details, for invoices', 'bank', { area: true, place: 'Bank, account number, IFSC' })}
       <div class="pair"><div class="field"><label for="g-style">Look of new documents</label><select id="g-style"><option value="navy">Dark blue</option><option value="light">White, needs less ink</option></select></div><div class="field"><label for="g-lang">Language of new documents</label><select id="g-lang"><option value="en">English</option><option value="te">తెలుగు</option><option value="hi">हिन्दी</option></select></div></div></section>
@@ -246,7 +359,7 @@ async function settingsPage(page) {
   $('#g-style').onchange = (e) => { app.settings.style = e.target.value; keep(); };
   $('#g-lang').onchange = (e) => { app.settings.lang = e.target.value; keep(); };
   signature($('#sign'), c, keep);
-  if ($('#qr-in')) $('#qr-in').onclick = async () => { if (app.status.signedIn) { await api('/api/sign-out', { method: 'POST', body: {} }).catch(fail); settingsPage(page); } else if (await app.askPasscode()) settingsPage(page); };
+  if ($('#qr-in')) $('#qr-in').onclick = async () => { if (app.status.signedIn) { await app.signOut(); } else if (await app.askPasscode()) settingsPage(page); };
   const code = () => { $('#g-code').textContent = driveScript($('#g-key').value.trim()); };
   code();
   $('#g-key').oninput = () => { app.settings.drive.key = $('#g-key').value.trim(); keep(); code(); };
@@ -267,7 +380,7 @@ async function settingsPage(page) {
     const file = e.target.files[0];
     e.target.value = '';
     if (!file || !await ask('Open this backup?', 'Your products and company details here are replaced by the ones in the file. Your documents stay.', 'Open it')) return;
-    try { const r = await store.readBackup(await file.text()); app.settings = null; await show(); toast(`${r.products} products and ${r.docs} documents came in`); } catch (err) { fail(err); }
+    try { const r = await store.readBackup(await file.text()); app.settings = null; app.synced = false; await start(); if (app.status.signedIn) { await app.saveSettings(); await app.saveProducts(); for (const d of await store.allDocs()) await app.saveDoc(d); } await show(); toast(`${r.products} products and ${r.docs} documents came in`); } catch (err) { fail(err); }
   };
 }
 function signature(box, c, keep) {

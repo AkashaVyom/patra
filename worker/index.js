@@ -40,6 +40,9 @@ export class Register extends DurableObject {
       CREATE INDEX IF NOT EXISTS documents_created ON documents (created_at);
       CREATE INDEX IF NOT EXISTS documents_number ON documents (kind, number);
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, until INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS app_data (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS drafts_updated ON drafts (updated_at);
     `);
   }
 
@@ -117,6 +120,65 @@ export class Register extends DurableObject {
     // ---- Only with the passcode ----
     if (!ready || !await this.signedIn(request)) throw new Refused(401, 'Type your passcode first', 'SIGN_IN');
 
+    // ---- Cloud storage for settings, products, preferences, and draft documents ----
+    if (path === '/api/data' && method === 'GET') {
+      const kv = new Map(this.sql.exec('SELECT key, value FROM app_data').toArray().map((r) => [r.key, r.value]));
+      const parse = (k) => { try { return kv.has(k) ? JSON.parse(kv.get(k)) : null; } catch { return null; } };
+      const docs = this.sql.exec('SELECT id, data, updated_at, deleted FROM drafts ORDER BY updated_at DESC').toArray().map((r) => {
+        if (r.deleted) return { id: r.id, updated: r.updated_at, deleted: true };
+        try { return JSON.parse(r.data); } catch { return null; }
+      }).filter(Boolean);
+      return json({
+        settings: parse('settings'),
+        products: parse('products'),
+        prefs: parse('prefs') || {},
+        docs: docs.filter((d) => !d.deleted),
+        deletedDocs: docs.filter((d) => d.deleted).map((d) => ({ id: d.id, updated: d.updated })),
+      });
+    }
+    if (path === '/api/data/settings' && method === 'PUT') {
+      if (!body || typeof body !== 'object' || !body.company || typeof body.company !== 'object') throw new Refused(400, 'Settings are not valid');
+      const clean = structuredClone(body);
+      if (clean.drive && typeof clean.drive === 'object') clean.drive.key = ''; // Drive passcode never goes to Cloudflare
+      const now = Date.now();
+      this.sql.exec('INSERT INTO app_data (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', 'settings', JSON.stringify(clean), now);
+      return json({ ok: true, updatedAt: now });
+    }
+    if (path === '/api/data/products' && method === 'PUT') {
+      if (!Array.isArray(body.products)) throw new Refused(400, 'Products must be a list');
+      const clean = body.products.filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string' && p.name.trim());
+      if (!clean.length) throw new Refused(400, 'Keep at least one product');
+      const now = Date.now();
+      this.sql.exec('INSERT INTO app_data (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', 'products', JSON.stringify(clean), now);
+      return json({ ok: true, updatedAt: now });
+    }
+    if (path === '/api/data/prefs' && method === 'PUT') {
+      const existing = this.sql.exec("SELECT value FROM app_data WHERE key = 'prefs'").toArray()[0];
+      let prefs = {};
+      try { prefs = existing ? JSON.parse(existing.value) : {}; } catch { prefs = {}; }
+      if (body.lastProduct !== undefined) prefs.lastProduct = text(body.lastProduct, 80, 'Product');
+      if (body.useDrive !== undefined) prefs.useDrive = Boolean(body.useDrive);
+      const now = Date.now();
+      this.sql.exec('INSERT INTO app_data (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', 'prefs', JSON.stringify(prefs), now);
+      return json({ ok: true, updatedAt: now });
+    }
+    const draft = path.match(/^\/api\/data\/docs\/([a-zA-Z0-9_-]{1,80})$/);
+    if (draft && method === 'PUT') {
+      const id = draft[1];
+      if (!body || body.id !== id || !KINDS.has(body.kind) || !body.fields || typeof body.fields !== 'object') throw new Refused(400, 'This document is not valid');
+      const updated = Number(body.updated) || Date.now();
+      const existing = this.sql.exec('SELECT updated_at FROM drafts WHERE id = ?', id).toArray()[0];
+      if (existing && existing.updated_at > updated) return json({ ok: true, skipped: true, updatedAt: existing.updated_at });
+      this.sql.exec('INSERT INTO drafts (id, data, updated_at, deleted) VALUES (?, ?, ?, 0) ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at, deleted = 0', id, JSON.stringify({ ...body, updated }), updated);
+      return json({ ok: true, updatedAt: updated });
+    }
+    if (draft && method === 'DELETE') {
+      const id = draft[1];
+      const now = Date.now();
+      this.sql.exec("INSERT INTO drafts (id, data, updated_at, deleted) VALUES (?, '{}', ?, 1) ON CONFLICT(id) DO UPDATE SET data = '{}', updated_at = excluded.updated_at, deleted = 1", id, now);
+      return json({ ok: true, updatedAt: now });
+    }
+
     if (path === '/api/documents' && method === 'GET') {
       const q = (url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 80);
       const before = Number(url.searchParams.get('before')) || Number.MAX_SAFE_INTEGER;
@@ -175,7 +237,8 @@ export default {
       if (/\.[^/]+$/.test(url.pathname)) return new Response('Not found', { status: 404 });
       return env.ASSETS.fetch(new Request(new URL('/', url), { method: request.method === 'HEAD' ? 'HEAD' : 'GET' }));
     }
-    if (Number(request.headers.get('content-length')) > 20000) return json({ error: 'This is too big' }, 413);
+    const maxBytes = url.pathname.startsWith('/api/data') ? 5 * 1024 * 1024 : 20000;
+    if (Number(request.headers.get('content-length')) > maxBytes) return json({ error: 'This is too big' }, 413);
     try {
       return await env.REGISTER.get(env.REGISTER.idFromName('main')).fetch(request);
     } catch (err) {

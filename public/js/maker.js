@@ -26,7 +26,7 @@ export async function newDocument(kind, app, from = null) {
   const first = { gst: 'none', discountKind: 'percent', discount: '', useSignature: true, items: ['quotation', 'invoice', 'proposal'].includes(kind) ? [{ name: '', about: '', qty: '1', rate: '' }] : [], features: kind === 'brochure' ? [{ name: '', about: '' }] : [], ...(kind === 'certificate' ? { heading: 'Certificate of completion' } : {}), ...(kind === 'report' ? { contents: true } : {}) };
   const now = Date.now();
   const doc = { id: crypto.randomUUID(), kind, lang: from?.lang || s.lang, style: from?.style || s.style, productId: from?.productId || (await store.get('lastProduct')) || app.products[0]?.id, picture: from?.picture || null, qr: from?.qr ?? true, fields: { ...first, ...(from ? structuredClone(from.fields) : {}), ...own }, created: now, updated: now };
-  await store.putDoc(doc);
+  await app.saveDoc(doc);
   return doc;
 }
 export const productOf = (doc, app) => app.products.find((p) => p.id === doc.productId) || { id: '', name: app.settings.company.name, line: '', color: '#1d56d8', link: '', logo: null };
@@ -156,7 +156,7 @@ export async function makerPage(root, id, app) {
       if (picUrl) URL.revokeObjectURL(picUrl);
       picUrl = url;
       const odd = missingLetters(JSON.stringify([f, productOf(doc, app).name, app.settings.company.name, app.settings.company.address]));
-      $('#state').textContent = odd.length ? `These letters cannot be shown in the PDF: ${odd.slice(0, 8).join(' ')}` : `${out.pages.length} ${out.pages.length === 1 ? 'page' : 'pages'}. Kept on this computer.`;
+      $('#state').textContent = odd.length ? `These letters cannot be shown in the PDF: ${odd.slice(0, 8).join(' ')}` : `${out.pages.length} ${out.pages.length === 1 ? 'page' : 'pages'}. Saved in Cloudflare.`;
       $('#state').style.color = odd.length ? 'var(--danger)' : '';
     } catch (err) {
       if (!gone) { $('#state').textContent = err.message; $('#sheets .loading')?.replaceChildren('The pages could not be made. Please open this page again.'); }
@@ -169,7 +169,7 @@ export async function makerPage(root, id, app) {
   function changed() {
     doc.updated = Date.now();
     clearTimeout(keep);
-    keep = setTimeout(() => store.putDoc(doc).catch(fail), 300);
+    keep = setTimeout(() => app.saveDoc(doc).catch(() => {}), 400);
     drawHint();
     later();
   }
@@ -185,7 +185,7 @@ export async function makerPage(root, id, app) {
       sums();
     } else if (t.dataset.d) {
       doc[t.dataset.d] = v;
-      if (t.dataset.d === 'productId') store.set('lastProduct', v);
+      if (t.dataset.d === 'productId') app.setPref('lastProduct', v);
     } else if (t.dataset.l) { f[t.dataset.l][t.dataset.i][t.dataset.k] = v; sums(); } else return;
     changed();
   });
@@ -203,7 +203,7 @@ export async function makerPage(root, id, app) {
     } else if (b.dataset.drop) { f[b.dataset.drop].splice(Number(b.dataset.i), 1); drawItems(); drawFeatures(); changed(); } else if (b.id === 'pic-off') { doc.picture = null; drawPicture(); changed(); } else if (b.id === 'example') {
       Object.assign(f, structuredClone(SAMPLES[doc.kind]));
       if (doc.kind === 'invoice') f.gst = 'same';
-      store.putDoc(doc).then(() => app.go(`/make/${doc.id}`, true));
+      app.saveDoc(doc).then(() => app.go(`/make/${doc.id}`, true));
     }
   });
   root.querySelector('.maker-tabs').addEventListener('click', (e) => {
@@ -267,7 +267,7 @@ export async function makerPage(root, id, app) {
         await store.putFile(doc.id, { name: `${file}.pdf`, bytes });
         doc.sent = { at: Date.now(), code, hash, file: `${file}.pdf` };
         doc.updated = Date.now();
-        await store.putDoc(doc);
+        await app.saveDoc(doc).catch(() => {});
         const done = []; const wrong = [];
         if (here) {
           if (handle) { try { done.push(`Saved in your folder “${handle.name}” as ${await saveInFolder(handle, file, bytes)}`); } catch { download(`${file}.pdf`, bytes); done.push('The folder did not work, so it is in your downloads'); } } else { download(`${file}.pdf`, bytes); done.push('Saved in your downloads'); }
@@ -277,11 +277,11 @@ export async function makerPage(root, id, app) {
           try {
             const link = await saveToDrive(s.drive, { name: file, bytes, isPublic });
             Object.assign(doc.sent, { link, isPublic });
-            await store.putDoc(doc);
+            await app.saveDoc(doc).catch(() => {});
             if (code) await api(`/api/documents/${code}`, { method: 'PATCH', body: { link } }).catch(() => {});
           } catch (err) { wrong.push(err.message); }
         }
-        await store.set('useDrive', inDrive);
+        await app.setPref('useDrive', inDrive);
         d.close();
         ready(doc, bytes, done, wrong);
       } catch (err) { go.disabled = false; go.textContent = 'Save'; fail(err); }
@@ -303,5 +303,5 @@ export async function makerPage(root, id, app) {
 
   drawItems(); drawFeatures(); drawPicture(); drawHint();
   draw();
-  return () => { gone = true; clearTimeout(timer); if (picUrl) URL.revokeObjectURL(picUrl); clearTimeout(keep); store.putDoc(doc).catch(() => {}); };
+  return () => { gone = true; clearTimeout(timer); if (picUrl) URL.revokeObjectURL(picUrl); clearTimeout(keep); app.saveDoc(doc).catch(() => {}); };
 }
