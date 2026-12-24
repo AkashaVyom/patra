@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // The website and the list of verify codes, in one Worker. Cloudflare makes the storage on the first deploy.
+  "name": "patra",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "none",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": { "bindings": [{ "name": "REGISTER", "class_name": "Register" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Register"] }],
+  "keep_vars": true,
+  "observability": { "enabled": true }
+}

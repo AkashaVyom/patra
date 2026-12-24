@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Ganita">
+  <defs>
+    <linearGradient id="ga-deep" x1="18" y1="18" x2="80" y2="92" gradientUnits="userSpaceOnUse"><stop stop-color="#3f97ff"/><stop offset="1" stop-color="#2445e6"/></linearGradient>
+    <linearGradient id="ga-ice" x1="20" y1="76" x2="78" y2="26" gradientUnits="userSpaceOnUse"><stop stop-color="#4cc3ff"/><stop offset="1" stop-color="#d6fbff"/></linearGradient>
+    <mask id="ga-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <path fill="#fff" d="M0 0H100V100H0z"/><circle cx="84" cy="17" r="15"/>
+      <g fill="none" stroke="#000" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"><path d="M65 37A22 22 0 1 0 69 57H51M60 48V66"/></g>
+    </mask>
+  </defs>
+  <circle cx="49" cy="52" r="43" fill="url(#ga-deep)" mask="url(#ga-cut)"/>
+  <g fill="none" stroke="url(#ga-ice)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"><path d="M65 37A22 22 0 1 0 69 57H51M60 48V66"/></g>
+  <circle cx="84" cy="17" r="9" fill="#a6f1ff"/>
+</svg>

@@ -1,0 +1,19 @@
+{
+  "name": "patra",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Makes PDF documents with QR codes that can be checked. By AkashaVyom Labs.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "jsqr": "^1.4.0",
+    "wrangler": "^4.177.0"
+  }
+}

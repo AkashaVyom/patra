@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Rekha">
+  <defs>
+    <linearGradient id="rk-light" x1="4" y1="84" x2="88" y2="18" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3b8bff"/><stop offset=".5" stop-color="#4cc3ff"/><stop offset="1" stop-color="#a6f1ff"/>
+    </linearGradient>
+    <linearGradient id="rk-deep" x1="18" y1="18" x2="80" y2="92" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3f97ff"/><stop offset="1" stop-color="#2445e6"/>
+    </linearGradient>
+    <mask id="rk-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <circle cx="49" cy="52" r="43" fill="#fff"/>
+      <path d="M-4 78C16 86 30 74 38 58C46 41 58 34 86 14" fill="none" stroke="#000" stroke-width="25" stroke-linecap="round"/>
+      <circle cx="84" cy="17" r="14.5" fill="#000"/>
+    </mask>
+    <clipPath id="rk-ball"><circle cx="49" cy="52" r="43"/><rect x="50" y="-10" width="60" height="55"/></clipPath>
+  </defs>
+  <g mask="url(#rk-cut)"><path fill="url(#rk-deep)" d="M0 0H100V100H0z"/></g>
+  <path clip-path="url(#rk-ball)" d="M-4 78C16 86 30 74 38 58C45 43 53 37 67 28.5" fill="none" stroke="url(#rk-light)" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="84" cy="17" r="9" fill="#a6f1ff"/>
+</svg>
