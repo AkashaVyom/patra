@@ -110,21 +110,24 @@ export async function pullFromCloud(api) {
   const deletedMap = new Map((remote.deletedDocs || []).map((d) => [d.id, d.updated || 0]));
   const remoteDocs = new Map((remote.docs || []).map((d) => [d.id, d]));
 
+  const localWrites = [];
+  const cloudWrites = [];
   for (const d of remoteDocs.values()) {
     const mine = localDocs.find((x) => x.id === d.id);
-    if (!mine || (d.updated || 0) >= (mine.updated || 0)) await putDoc(d);
+    if (!mine || (d.updated || 0) >= (mine.updated || 0)) localWrites.push(putDoc(d));
   }
   for (const mine of localDocs) {
     const delAt = deletedMap.get(mine.id);
     if (delAt && delAt >= (mine.updated || 0)) {
-      await deleteDoc(mine.id);
+      localWrites.push(deleteDoc(mine.id));
       continue;
     }
     const theirs = remoteDocs.get(mine.id);
     if (!theirs || (mine.updated || 0) > (theirs.updated || 0)) {
-      await syncDoc(mine, api);
+      cloudWrites.push(syncDoc(mine, api));
     }
   }
+  await Promise.all([...localWrites, ...cloudWrites]);
 
   return { settings, products };
 }

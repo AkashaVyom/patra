@@ -10,13 +10,15 @@ import { makerPage, newDocument, productOf } from './maker.js';
 import { esc, icon, toast, fail, popup, ask, copyRow, agoText } from './ui.js';
 
 const root = document.getElementById('app');
-const app = { settings: null, products: [], status: { ready: false, signedIn: false }, synced: false };
+const app = { settings: null, products: [], status: { ready: false, signedIn: false }, statusChecked: false, synced: false };
 let leave = () => {};
 let turn = 0;
+let syncPromise = null;
 
 const handleSyncError = (err) => {
   if (err?.status === 401) {
     app.status.signedIn = false;
+    app.statusChecked = true;
     app.synced = false;
     toast('Your session ended. Please sign in again.', 'error');
     show();
@@ -34,7 +36,7 @@ app.saveProducts = async () => {
 };
 app.saveDoc = async (doc) => {
   await store.putDoc(doc);
-  if (app.status.signedIn) await store.syncDoc(doc, api).catch((err) => { handleSyncError(err); throw err; });
+  if (app.status.signedIn) store.syncDoc(doc, api).catch(handleSyncError);
 };
 app.deleteDoc = async (id) => {
   await store.deleteDoc(id);
@@ -46,11 +48,17 @@ app.setPref = async (key, value) => {
     store.syncPrefs({ [key]: value }, api).catch(handleSyncError);
   }
 };
-app.checkStatus = async () => { try { app.status = await api('/api/status'); } catch { app.status = { ready: false, signedIn: false, offline: true }; } return app.status; };
+app.checkStatus = async () => {
+  try { app.status = await api('/api/status'); } catch { app.status = { ready: false, signedIn: false, offline: true }; }
+  app.statusChecked = true;
+  return app.status;
+};
 app.signOut = async () => {
   await api('/api/sign-out', { method: 'POST', body: {} }).catch(() => {});
   app.status.signedIn = false;
+  app.statusChecked = true;
   app.synced = false;
+  syncPromise = null;
   app.settings = null;
   app.products = [];
   app.go('/', true);
@@ -103,20 +111,26 @@ async function show() {
   const path = location.pathname.replace(/\/+$/, '') || '/';
   document.querySelectorAll('dialog').forEach((d) => d.close());
   const outside = path === '/v' || path.startsWith('/v/');
-  const page = frame(path, outside);
+  if (outside) {
+    const page = frame(path, true);
+    document.title = 'Check a document | Patra';
+    try { await checkPage(page, path.slice(3)); } catch (err) { console.error(err); page.innerHTML = `<main class="wide"><p class="empty">${esc(err.message)}</p></main>`; }
+    return;
+  }
   try {
-    if (outside) { document.title = 'Check a document | Patra'; await checkPage(page, path.slice(3)); return; }
-    await app.checkStatus();
-    if (mine !== turn) return;
+    // Only check auth status on initial load or after sign-out/expiry, not on every tab click.
+    if (!app.statusChecked || !app.status.signedIn) {
+      await app.checkStatus();
+      if (mine !== turn) return;
+    }
     if (!app.status.signedIn) {
       document.title = 'Sign in | Patra';
-      frame(path, false);
-      loginPage(document.getElementById('page'));
+      const page = frame(path, false);
+      loginPage(page);
       return;
     }
-    if (!app.settings || !app.synced) await start();
+    if (!app.settings) await start();
     if (mine !== turn) return;
-    // Re-render header now that we know we are signed in
     const activePage = frame(path, false);
     if (path === '/') { document.title = 'Patra | AkashaVyom Labs'; await homePage(activePage); } else if (path.startsWith('/make/')) {
       document.title = 'Write | Patra';
@@ -127,29 +141,51 @@ async function show() {
     if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView(); else scrollTo(0, 0);
   } catch (err) {
     console.error(err);
+    const page = frame(path, false);
     page.innerHTML = `<main class="wide"><p class="empty">${esc(err.message)}</p></main>`;
   }
 }
 async function start() {
-  if (app.status.signedIn) {
-    try {
-      const synced = await store.pullFromCloud(api);
+  const [localSettings, localProducts] = await Promise.all([store.get('settings'), store.get('products')]);
+  const hasCache = Boolean(localSettings && localProducts);
+  if (hasCache) {
+    app.settings = { ...store.FIRST_SETTINGS, ...localSettings, company: { ...store.FIRST_SETTINGS.company, ...localSettings.company } };
+    app.products = localProducts;
+  }
+  const syncNow = () => {
+    syncPromise ??= store.pullFromCloud(api).then((synced) => {
       app.settings = synced.settings;
       app.products = synced.products;
       app.synced = true;
-      navigator.storage?.persist?.().catch(() => {});
-      return;
-    } catch (err) {
+      return synced;
+    }).catch((err) => {
+      syncPromise = null;
       if (err?.status === 401) {
         app.status.signedIn = false;
+        app.statusChecked = true;
         app.synced = false;
         throw err;
       }
-      fail(err);
+      if (!hasCache) fail(err);
+      return null;
+    });
+    return syncPromise;
+  };
+  if (app.status.signedIn) {
+    if (hasCache) {
+      // Render instantly from IndexedDB and refresh from Cloudflare in the background.
+      syncNow().catch(() => {});
+      navigator.storage?.persist?.().catch(() => {});
+      return;
+    }
+    const synced = await syncNow();
+    if (synced) {
+      navigator.storage?.persist?.().catch(() => {});
+      return;
     }
   }
-  let s = await store.get('settings');
-  let p = await store.get('products');
+  let s = localSettings;
+  let p = localProducts;
   if (!s) { s = structuredClone(store.FIRST_SETTINGS); await store.set('settings', s); }
   if (!p) { p = structuredClone(store.FIRST_PRODUCTS); await store.set('products', p); }
   app.settings = { ...store.FIRST_SETTINGS, ...s, company: { ...store.FIRST_SETTINGS.company, ...s.company } };
@@ -334,7 +370,6 @@ function editProduct(p, page) {
 async function settingsPage(page) {
   const c = app.settings.company;
   const I = (label, k, { area = false, place = '' } = {}) => `<div class="field"><label for="c-${k}">${label}</label>${area ? `<textarea id="c-${k}" data-c="${k}" maxlength="400" placeholder="${esc(place)}">${esc(c[k])}</textarea>` : `<input id="c-${k}" data-c="${k}" maxlength="200" value="${esc(c[k])}" placeholder="${esc(place)}" />`}</div>`;
-  await app.checkStatus();
   page.innerHTML = `<main class="wide"><h1>Settings</h1><p class="lead">Fill this one time. It is stored in Cloudflare and synced to every device you sign in on.</p>
     <section class="card panel"><h2>Your company</h2><p class="help">Comes on every quotation, invoice, receipt and letter.</p>
       ${I('Name', 'name')}${I('Address', 'address', { area: true })}<div class="pair">${I('Phone', 'phone')}${I('Email', 'email')}${I('Website', 'website')}${I('GSTIN', 'gstin', { place: 'Leave empty if you have none' })}${I('Who signs', 'signer')}${I('UPI ID, for the pay QR code', 'upi', { place: 'name@bank' })}</div>${I('Bank details, for invoices', 'bank', { area: true, place: 'Bank, account number, IFSC' })}
